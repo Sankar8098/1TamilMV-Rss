@@ -1,0 +1,78 @@
+name: Tamil RSS
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/tamil-feed.yml']
+  schedule:
+    - cron: '4,14,24,34,44,54 * * * *'
+permissions:
+  contents: write
+concurrency: publish-tamil-feed
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Build Tamil movie and series feed
+        env:
+          SOURCE: ${{ vars.TMV_URL || 'https://www.1tamilmv.de/' }}
+        run: |
+          python3 - <<'PY'
+          import os,re
+          from html.parser import HTMLParser
+          from urllib.request import urlopen,Request
+          from urllib.parse import urljoin,urlsplit,unquote
+          from xml.etree import ElementTree as ET
+
+          def valid(u):
+              p=urlsplit(u)
+              return p.scheme=='https' and re.fullmatch(r'(?:www\.)?1tamilmv\.[a-z]{2,20}',p.hostname or '')
+          base=os.environ['SOURCE']
+          if not valid(base): raise ValueError('Invalid TMV_URL')
+          with urlopen(Request(base,headers={'User-Agent':'RSSReader/1.0'}),timeout=30) as res:
+              base=res.url
+              if not valid(base): raise ValueError('Unexpected redirect')
+              page=res.read(6000000).decode('utf8','replace')
+          items={}
+          class Topics(HTMLParser):
+              def handle_starttag(self,tag,attrs):
+                  if tag!='a': return
+                  url=urljoin(base,dict(attrs).get('href') or '')
+                  match=re.search(r'/topic/(\d+)-([^/?&#]+)',unquote(url),re.I)
+                  if not match or not valid(url): return
+                  key,slug=match.groups()
+                  title=' '.join(slug.replace('-',' ').split())
+                  if not re.search(r'\btamil\b',title,re.I): return
+                  if not re.search(r'\b(?:20\d\d|19\d\d|s\d{1,2}|season|ep\d*|1080p|720p|480p)\b',title,re.I): return
+                  if re.search(r'\b(?:trailer|teaser|songs?|review|promo)\b',title,re.I): return
+                  items.setdefault(key,(title.title(),url))
+          Topics().feed(page)
+          if not items: raise RuntimeError('No Tamil topics found. Check TMV_URL and source availability.')
+          root=ET.Element('rss',version='2.0')
+          ch=ET.SubElement(root,'channel')
+          for k,v in [('title','Tamil movies and series'),('link',base),('description','Latest TamilMV Tamil topic links')]:
+              ET.SubElement(ch,k).text=v
+          for key,(title,url) in list(items.items())[:100]:
+              item=ET.SubElement(ch,'item')
+              ET.SubElement(item,'title').text=title
+              ET.SubElement(item,'link').text=url
+              ET.SubElement(item,'guid',isPermaLink='false').text='tmv-'+key
+          ET.indent(root)
+          ET.ElementTree(root).write('feed.xml',encoding='utf-8',xml_declaration=True)
+          ET.parse('feed.xml')
+          print('Feed entries:',len(ch.findall('item')))
+          PY
+      - name: Update feed branch only when XML changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          api="repos/$GITHUB_REPOSITORY"
+          if ! gh api "$api/git/ref/heads/rss-output" >/dev/null; then
+            gh api -X POST "$api/git/refs" -f ref=refs/heads/rss-output -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          old=$(gh api "$api/contents/feed.xml?ref=rss-output" --jq .sha 2>/dev/null || true)
+          if [ "$old" = "$(git hash-object feed.xml)" ]; then exit 0; fi
+          args=()
+          if [ -n "$old" ]; then args=(-f "sha=$old"); fi
+          gh api -X PUT "$api/contents/feed.xml" -f branch=rss-output -f message='Refresh RSS [skip ci]' -f content="$(base64 -w0 feed.xml)" "${args[@]}" >/dev/null
